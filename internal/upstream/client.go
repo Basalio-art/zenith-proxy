@@ -138,24 +138,37 @@ func BuildRequest(method, urlStr string, headers httpclient.Header, body io.Read
 		return nil, err
 	}
 
-	// Set default headers
-	req.Header = httpclient.Header{
-		"User-Agent":         {"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"},
-		"Accept":             {"*/*"},
-		"Accept-Language":    {"en-US,en;q=0.9"},
-		"Accept-Encoding":    {"identity"},
-		"sec-ch-ua":          {`"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"`},
-		"sec-ch-ua-mobile":   {"?0"},
-		"sec-ch-ua-platform": {`"Windows"`},
-		"sec-fetch-site":     {"cross-site"},
-		"sec-fetch-mode":     {"cors"},
-		"sec-fetch-dest":     {"empty"},
-		"Priority":           {"u=1, i"},
-	}
+	// Build the default header set. Keys MUST be in canonical MIME form:
+	// manifest headers applied via ToHeaders() will replace these entirely
+	// (via http.Header.Set which replaces the value for the key), so they
+	// do not survive as duplicate wire headers under different spellings.
+	req.Header = httpclient.Header{}
 
-	// Override with provided headers
+	// Always set these core headers first; manifest ToHeaders() will
+	// override any that match (Set replaces the existing value).
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Accept-Encoding", "identity")
+
+	// Set Sec-Fetch headers to same-site by default, since many CDNs
+	// (Settlar, FlixCloud, etc.) reject cross-site. Manifest headers
+	// can override this per-provider.
+	req.Header.Set("Sec-Ch-Ua", `"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"`)
+	req.Header.Set("Sec-Ch-Ua-Mobile", "?0")
+	req.Header.Set("Sec-Ch-Ua-Platform", `"Windows"`)
+	req.Header.Set("Sec-Fetch-Site", "same-site")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Priority", "u=1, i")
+
+	// Override with provided headers. Since we use http.Header.Set (not
+	// the raw httpclient.Header assignment), manifest headers replace
+	// rather than duplicate the defaults above.
 	for k, v := range headers {
-		req.Header[k] = v
+		for _, val := range v {
+			req.Header.Set(k, val)
+		}
 	}
 
 	return req, nil

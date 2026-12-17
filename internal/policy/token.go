@@ -13,34 +13,34 @@ import (
 )
 
 var (
-	ErrInvalidToken       = errors.New("invalid or expired token")
-	ErrTokenExpired       = errors.New("token expired")
-	ErrHostNotAllowed     = errors.New("host not in allowlist")
-	ErrInvalidURL         = errors.New("invalid URL")
-	ErrPrivateIP          = errors.New("private/reserved IP not allowed")
-	ErrBlockedHostname    = errors.New("blocked hostname")
-	ErrBlockedScheme      = errors.New("blocked scheme")
-	ErrBlockedPort        = errors.New("blocked port")
-	ErrDNSRebinding       = errors.New("dns rebinding detected")
+	ErrInvalidToken    = errors.New("invalid or expired token")
+	ErrTokenExpired    = errors.New("token expired")
+	ErrHostNotAllowed  = errors.New("host not in allowlist")
+	ErrInvalidURL      = errors.New("invalid URL")
+	ErrPrivateIP       = errors.New("private/reserved IP not allowed")
+	ErrBlockedHostname = errors.New("blocked hostname")
+	ErrBlockedScheme   = errors.New("blocked scheme")
+	ErrBlockedPort     = errors.New("blocked port")
+	ErrDNSRebinding    = errors.New("dns rebinding detected")
 )
 
 type ValidateRedirectFunc func(*url.URL) error
 
 type HeaderSet struct {
-	Referer   string `json:"referer,omitempty"`
-	Origin    string `json:"origin,omitempty"`
-	UserAgent string `json:"user_agent,omitempty"`
-	Auth      string `json:"auth,omitempty"`
+	Referer   string            `json:"referer,omitempty"`
+	Origin    string            `json:"origin,omitempty"`
+	UserAgent string            `json:"user_agent,omitempty"`
+	Auth      string            `json:"auth,omitempty"`
 	Extra     map[string]string `json:"extra,omitempty"`
 }
 
 type TokenPayload struct {
-	URL         string    `json:"u"`
-	Provider    string    `json:"p"`
-	HeaderSetID string    `json:"h"`
-	Exp         int64     `json:"e"`
-	Kind        string    `json:"k"` // hls, mp4, dash, embed
-	Codec       string    `json:"c,omitempty"` // flixcloud-b64-xor, none
+	URL         string `json:"u"`
+	Provider    string `json:"p"`
+	HeaderSetID string `json:"h"`
+	Exp         int64  `json:"e"`
+	Kind        string `json:"k"`           // hls, mp4, dash, embed
+	Codec       string `json:"c,omitempty"` // flixcloud-b64-xor, none
 }
 
 func SignToken(secret []byte, payload *TokenPayload) (string, error) {
@@ -83,6 +83,15 @@ func VerifyToken(secret []byte, token string) (*TokenPayload, error) {
 
 // ValidateURL performs comprehensive SSRF checks with optional allowlist enforcement
 func ValidateURL(rawURL string, allowlist *Allowlist, enforceAllowlist bool) (*url.URL, error) {
+	return ValidateURLWithTrusted(rawURL, allowlist, enforceAllowlist, nil)
+}
+
+// ValidateURLWithTrusted behaves like ValidateURL but lets explicitly trusted
+// origins bypass the blocked-hostname/port/DNS checks for their configured
+// path prefixes. Trusted origins also bypass allowlist enforcement because they
+// are configured locally (ANIVEXA_BASE) rather than discovered from upstream
+// data. Every other URL keeps the full SSRF policy.
+func ValidateURLWithTrusted(rawURL string, allowlist *Allowlist, enforceAllowlist bool, trusted []TrustedOrigin) (*url.URL, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, ErrInvalidURL
@@ -97,6 +106,12 @@ func ValidateURL(rawURL string, allowlist *Allowlist, enforceAllowlist bool) (*u
 	host := u.Hostname()
 	if host == "" {
 		return nil, ErrInvalidURL
+	}
+
+	// Explicitly trusted origins may resolve to loopback/private addresses and
+	// use non-standard ports (e.g. the co-hosted AniVexa API).
+	if isTrusted(u, trusted) {
+		return u, nil
 	}
 
 	// Blocked hostnames

@@ -2,9 +2,9 @@ package handlers
 
 import (
 	"encoding/base64"
-	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -19,8 +19,11 @@ import (
 )
 
 type SourcesResponse struct {
-	AnilistID  int                        `json:"anilistId"`
-	Episode    int                        `json:"episode"`
+	AnilistID int                   `json:"anilistId"`
+	Episode   resolve.EpisodeNumber `json:"episode"`
+	// EpisodeID echoes the requested value, which may be a provider slug
+	// (AnimeSalt) or a decimal (AniHQ / Pahenime) instead of an integer.
+	EpisodeID  string                     `json:"episodeId,omitempty"`
 	Audio      string                     `json:"audio"`
 	Provider   string                     `json:"provider"`
 	Sources    []resolve.NormalizedSource `json:"sources"`
@@ -35,28 +38,34 @@ func Sources(cfg *config.Config) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
 
-		anilistID := c.Query("anilist")
-		provider := c.Query("provider")
-		audio := c.Query("audio")
-		epStr := c.Query("ep")
+		anilistID := strings.TrimSpace(c.Query("anilist"))
+		provider := strings.TrimSpace(c.Query("provider"))
+		audio := strings.ToLower(strings.TrimSpace(c.Query("audio")))
+		epStr := strings.TrimSpace(c.Query("ep"))
 
 		if anilistID == "" || provider == "" || audio == "" || epStr == "" {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "missing required params: anilist, provider, audio, ep"})
 			return
 		}
 
-		var anilist, ep int
-		fmt.Sscanf(anilistID, "%d", &anilist)
-		fmt.Sscanf(epStr, "%d", &ep)
+		anilist, err := strconv.Atoi(anilistID)
+		if err != nil || anilist <= 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "anilist must be a positive integer"})
+			return
+		}
+		if audio != "sub" && audio != "dub" {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "audio must be sub or dub"})
+			return
+		}
 
-		wr, err := anivexa.GetWatch(ctx, provider, anilist, audio, ep)
+		wr, err := anivexa.GetWatch(ctx, provider, anilist, audio, epStr)
 		if err != nil {
 			c.JSON(http.StatusBadGateway, gin.H{
-				"error":    "upstream_failed",
-				"provider": provider,
-				"anilist":  anilist,
-				"episode":  ep,
-				"detail":   err.Error(),
+				"error":     "upstream_failed",
+				"provider":  provider,
+				"anilist":   anilist,
+				"episodeId": epStr,
+				"detail":    err.Error(),
 			})
 			return
 		}
@@ -78,9 +87,15 @@ func Sources(cfg *config.Config) gin.HandlerFunc {
 			sources = []resolve.NormalizedSource{}
 		}
 
+		var episode resolve.EpisodeNumber
+		if wr != nil {
+			episode = wr.ResolvedEpisode()
+		}
+
 		c.JSON(http.StatusOK, SourcesResponse{
 			AnilistID:  anilist,
-			Episode:    ep,
+			Episode:    episode,
+			EpisodeID:  epStr,
 			Audio:      audio,
 			Provider:   provider,
 			Sources:    sources,
@@ -99,6 +114,7 @@ func Play(cfg *config.Config) gin.HandlerFunc {
 		EmbedTTL:    cfg.CacheEmbedTTL,
 		NegativeTTL: cfg.CacheNegativeTTL,
 	})
+	trustedOrigins := policy.AnivexaTrustedOrigins(cfg.AnivexaBase)
 
 	return func(c *gin.Context) {
 		ctx := c.Request.Context()
@@ -125,7 +141,7 @@ func Play(cfg *config.Config) gin.HandlerFunc {
 			playlistKey, _ = base64.StdEncoding.DecodeString(c.Query("playlist_key"))
 
 			// Validate URL against allowlist (enforced for token flow)
-			_, err = policy.ValidateURL(targetURL, policy.GlobalAllowlist, true)
+			_, err = policy.ValidateURLWithTrusted(targetURL, policy.GlobalAllowlist, true, trustedOrigins)
 			if err != nil {
 				c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 				return
@@ -146,7 +162,7 @@ func Play(cfg *config.Config) gin.HandlerFunc {
 			auth := c.Query("auth")
 
 			// Validate URL against allowlist (NOT enforced for legacy flow - SSRF protection still applies)
-			_, err := policy.ValidateURL(targetURL, policy.GlobalAllowlist, false)
+			_, err := policy.ValidateURLWithTrusted(targetURL, policy.GlobalAllowlist, false, trustedOrigins)
 			if err != nil {
 				c.JSON(http.StatusForbidden, gin.H{"error": err.Error()})
 				return
@@ -179,9 +195,13 @@ func Play(cfg *config.Config) gin.HandlerFunc {
 			playlistKey, _ = base64.StdEncoding.DecodeString(c.Query("playlist_key"))
 		}
 
-		// Fast kind detection from URL extension to avoid probe round-trip
+		// Fast kind detection from URL extension to avoid probe round-trip.
+		// AniVexa-hosted /stream/... routes are extensionless HLS manifests and
+		// segments, so route them straight through streamHLS without probing.
 		kind := detectKindFromURL(targetURL)
-		if kind == media.MediaKindUnknown {
+		if policy.IsTrustedURL(targetURL, trustedOrigins) {
+			kind = media.MediaKindHLS
+		} else if kind == media.MediaKindUnknown {
 			// Only probe when URL extension is ambiguous
 			probe, _ := media.ProbeMedia(ctx, targetURL, headerSet, cfg)
 			if probe != nil {
@@ -244,6 +264,8 @@ func getHeaderSetForProvider(provider, targetURL string) http.Header {
 	}
 
 	switch provider {
+	case "anihq":
+		h.Set("Referer", "https://anihq.cc/")
 	case "reanime":
 		h.Set("Referer", "https://flixcloud.cc/")
 		h.Set("Origin", "https://flixcloud.cc")
@@ -252,10 +274,16 @@ func getHeaderSetForProvider(provider, targetURL string) http.Header {
 		h.Set("Referer", "https://megaplay.buzz/")
 	case "animegg":
 		h.Set("Referer", "https://www.animegg.org/")
+	case "animenosub":
+		h.Set("Referer", "https://animenosub.to/")
 	case "anizone":
 		// works bare
 	case "aniwaves":
 		h.Set("Referer", "https://play.echovideo.ru/")
+	case "pahenime":
+		h.Set("Referer", "https://pahenime.com/")
+	case "animesalt":
+		h.Set("Referer", "https://animesalt.cx/")
 	case "kaa":
 		h.Set("Referer", "https://krussdomi.com/")
 		h.Set("Origin", "https://krussdomi.com") // no trailing slash
@@ -263,10 +291,12 @@ func getHeaderSetForProvider(provider, targetURL string) http.Header {
 		h.Set("Referer", "https://anime-dunya.com/")
 	case "animeonsen":
 		h.Set("Referer", "https://www.animeonsen.xyz/")
-	case "senshi":
-		h.Set("Referer", "https://senshi.to/")
-	case "mkissa":
-		h.Set("Referer", "https://mkissa.to/")
+	case "anipm":
+		h.Set("Referer", "https://anipm.pk/")
+	case "animeheaven":
+		h.Set("Referer", "https://animeheaven.me/")
+	case "mmani":
+		h.Set("Referer", "https://mmani.bluesagenaturals.com/")
 	}
 
 	return h
@@ -286,6 +316,18 @@ func extractProviderFromURL(targetURL string) string {
 		return "unknown"
 	}
 	host := u.Hostname()
+	path := strings.TrimSuffix(strings.ToLower(u.Path), "/")
+
+	// AniVexa-hosted stream routes identify the provider even when the URL
+	// points at the API origin rather than the provider's own CDN.
+	switch {
+	case strings.HasPrefix(path, "/stream/animesalt/"):
+		return "animesalt"
+	case path == "/stream/pahenime":
+		return "pahenime"
+	case strings.HasPrefix(path, "/stream/reanime/"):
+		return "reanime"
+	}
 
 	// Map known hosts to providers
 	switch {
@@ -305,10 +347,18 @@ func extractProviderFromURL(targetURL string) string {
 		return "animedunya"
 	case strings.Contains(host, "animeonsen"):
 		return "animeonsen"
-	case strings.Contains(host, "anidap") || strings.Contains(host, "senshi"):
-		return "senshi"
-	case strings.Contains(host, "wixmp") || strings.Contains(host, "allanime") || strings.Contains(host, "streamsb") || strings.Contains(host, "ok.ru") || strings.Contains(host, "streamlare"):
-		return "mkissa"
+	case strings.Contains(host, "anihq"):
+		return "anihq"
+	case strings.Contains(host, "pahenime"):
+		return "pahenime"
+	case strings.Contains(host, "animesalt"):
+		return "animesalt"
+	case strings.Contains(host, "anipm") || strings.Contains(host, "settlar"):
+		return "anipm"
+	case strings.Contains(host, "animeheaven"):
+		return "animeheaven"
+	case strings.Contains(host, "mmani") || strings.Contains(host, "anien.top"):
+		return "mmani"
 	}
 	return "unknown"
 }
@@ -361,7 +411,10 @@ func detectKindFromURL(rawURL string) media.MediaKind {
 		return media.MediaKindMP4
 	case strings.HasSuffix(path, ".webm") || strings.HasSuffix(path, ".mkv"):
 		return media.MediaKindWebM
-	case strings.HasSuffix(path, ".ts") || strings.HasSuffix(path, ".m4s") || strings.HasSuffix(path, ".m4a") || strings.Contains(path, "/segment") || strings.Contains(path, "/seg_"):
+	case strings.HasSuffix(path, ".ts"):
+		// MPEG-TS segments are handled by the HLS path (playlist or raw body).
+		return media.MediaKindHLS
+	case strings.HasSuffix(path, ".m4s") || strings.HasSuffix(path, ".m4a") || strings.Contains(path, "/segment") || strings.Contains(path, "/seg_"):
 		// Could be HLS segment or DASH init/media - probe needed
 		return media.MediaKindUnknown
 	}

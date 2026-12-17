@@ -177,6 +177,7 @@ func detectTypeFromURL(rawURL string) string {
 
 // EmbedPlayerHandler returns a handler for the dual-mode /v1/embed endpoint
 func EmbedPlayerHandler(cfg *config.Config) http.HandlerFunc {
+	trustedOrigins := policy.AnivexaTrustedOrigins(cfg.AnivexaBase)
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 
@@ -206,7 +207,7 @@ func EmbedPlayerHandler(cfg *config.Config) http.HandlerFunc {
 		wantsHTML := IsAcceptHTML(r)
 
 		// SSRF validation for both modes: scheme/host/port/DNS/private-IP checks
-		if _, err := policy.ValidateURL(targetURL, policy.GlobalAllowlist, false); err != nil {
+		if _, err := policy.ValidateURLWithTrusted(targetURL, policy.GlobalAllowlist, false, trustedOrigins); err != nil {
 			if wantsHTML {
 				renderErrorPage(w, http.StatusForbidden, "Invalid URL", err.Error(), "SSRF_BLOCKED")
 			} else {

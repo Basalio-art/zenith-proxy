@@ -82,19 +82,24 @@ func LoadManifestFile(path string) (*Manifest, error) {
 }
 
 type ProviderConfig struct {
-	ID          string            `yaml:"id"`
-	Name        string            `yaml:"name"`
-	Hosts       []string          `yaml:"hosts"`
-	HeaderSets  map[string]HeaderSet `yaml:"header_sets"`
-	Codecs      map[string]string `yaml:"codecs"`
-	Quirks      []string          `yaml:"quirks"`
-	Notes       string            `yaml:"notes"`
+	ID         string               `yaml:"id"`
+	Name       string               `yaml:"name"`
+	Hosts      []string             `yaml:"hosts"`
+	HeaderSets map[string]HeaderSet `yaml:"header_sets"`
+	Codecs     map[string]string    `yaml:"codecs"`
+	Quirks     []string             `yaml:"quirks"`
+	Notes      string               `yaml:"notes"`
 }
 
 type HeaderSet struct {
-	Referer    string `yaml:"referer"`
-	Origin     string `yaml:"origin"`
-	UserAgent  string `yaml:"user_agent"`
+	Referer   string            `yaml:"referer"`
+	Origin    string            `yaml:"origin"`
+	UserAgent string            `yaml:"user_agent"`
+	// Headers sets arbitrary request headers case-insensitively. Needed for
+	// anti-hotlink checks that key on browser metadata the defaults get wrong
+	// (e.g. Settlar rejects Sec-Fetch-Site: cross-site; an embed player sends
+	// same-site).
+	Headers map[string]string `yaml:"headers"`
 }
 
 func LoadManifest(path string) (*Manifest, error) {
@@ -189,14 +194,22 @@ func matchesHost(targetURL, hsName string, p *ProviderConfig) bool {
 
 func (hs HeaderSet) ToHeaders() http.Header {
 	h := http.Header{
-		"User-Agent": {hs.UserAgent},
-		"Accept":     {"*/*"},
+		"Accept": {"*/*"},
+	}
+	// Leave User-Agent unset when the manifest does not specify one so the
+	// upstream builder's Chrome default stays in effect.
+	if hs.UserAgent != "" {
+		h.Set("User-Agent", hs.UserAgent)
 	}
 	if hs.Referer != "" {
 		h.Set("Referer", hs.Referer)
 	}
 	if hs.Origin != "" {
 		h.Set("Origin", hs.Origin)
+	}
+	// Arbitrary manifest headers last so they can override the fields above.
+	for k, v := range hs.Headers {
+		h.Set(k, v)
 	}
 	return h
 }

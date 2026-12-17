@@ -1,24 +1,22 @@
 # Provider manifest for stream-proxy
-# Defines host patterns, required headers, and quirks per provider
+# Defines host patterns, required headers, and quirks per provider.
+#
+# Keep this file byte-identical to
+# cmd/stream-proxy/providers/manifest.yaml: main.go embeds the cmd copy, while
+# this copy is kept at the project root for reference.
 
 providers:
-  - id: mkissa
-    name: "MKissa"
+  - id: anihq
+    name: "AniHQ"
     hosts:
-      - "repackager.wixmp.com"
-      - "allanime.day"
-      - "streamsb.net"
-      - "ok.ru"
-      - "streamlare.com"
+      - "anihq.cc"
     header_sets:
       default:
-        referer: "https://mkissa.to"
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36"
-      wixmp:
-        referer: "https://mkissa.to"
+        referer: "https://anihq.cc/"
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     codecs:
-      wixmp: "none"
-    notes: "wixmp master.m3u8 works without headers; embeds need Referer"
+      default: "none"
+    notes: "Sub/dub catalogs; playable URLs come from third-party player embeds, so use the per-stream Referer returned by anivexa-api."
 
   - id: reanime
     name: "ReAnime (FlixCloud)"
@@ -37,9 +35,9 @@ providers:
       flixcloud: "flixcloud-b64-xor"
     quirks:
       - "playlist_b64_xor"
-      - "segment_ext_spoof:.webp|.png -> .ts"
+      - "segment_ext_preserved:.webp|.png URLs are live and must NOT be rewritten"
       - "token_in_master_only"
-    notes: "Master playlist is base64+XOR encoded with playlist_key; child playlists same encoding; segments listed as .webp/.png but are MPEG-TS; fetch .ts instead"
+    notes: "Master and child playlists are base64+XOR encoded with playlist_key. Segments are listed AND served as .webp/.png (hotlink camouflage; body is AES-128-encrypted TS per #EXT-X-KEY) - fetch the original extension, rewriting to .ts returns 404 Item not found."
 
   - id: anikoto
     name: "Anikoto (MegaPlay)"
@@ -67,6 +65,21 @@ providers:
     codecs:
       default: "none"
     notes: "MP4 via /play/<id>/video.mp4?for=<token>; requires Referer + 2 redirects; Range supported (206)"
+
+  - id: animenosub
+    name: "AnimeNoSub"
+    hosts:
+      - "animenosub.to"
+      - "vidmoly.biz"
+      - "nova.upn.one"
+      - "bysesayeveum.com"
+    header_sets:
+      default:
+        referer: "https://animenosub.to/"
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    codecs:
+      default: "none"
+    notes: "Upstream can return HTTP 526 (Cloudflare origin cert invalid); per-stream Referer is authoritative."
 
   - id: anizone
     name: "AniZone"
@@ -100,6 +113,37 @@ providers:
     codecs:
       echovideo: "none"
     notes: "HLS with wrong Content-Type (image/jpeg); segments ignore Range; embeds need their own Referer"
+
+  - id: pahenime
+    name: "Pahenime"
+    hosts:
+      - "pahenime.com"
+    header_sets:
+      default:
+        referer: "https://pahenime.com/"
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    codecs:
+      default: "none"
+    quirks:
+      - "api_hosted_stream:/stream/pahenime"
+      - "no_origin_header"
+    notes: "The playable HLS stream is proxied by anivexa-api on /stream/pahenime (fMP4 segments); the player embed stays on pahenime.com. Use Referer only."
+
+  - id: animesalt
+    name: "AnimeSalt"
+    hosts:
+      - "animesalt.cx"
+    header_sets:
+      default:
+        referer: "https://animesalt.cx/"
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    codecs:
+      default: "none"
+    quirks:
+      - "api_hosted_stream:/stream/animesalt/"
+      - "no_origin_header"
+      - "episode_ids_are_slugs"
+    notes: "Episode IDs are slugs. The playable HLS stream is proxied by anivexa-api on /stream/animesalt/<slug>/<audio>; segments are MPEG-TS. Ravok manifests live on dynamic hosts. Use Referer only."
 
   - id: kaa
     name: "KickAssAnime (CatStream)"
@@ -147,62 +191,46 @@ providers:
       - "dash_with_auth_optional"
     notes: "DASH MPD + .m4s init/media; Authorization from anivexa is optional (Referer alone works); sub only"
 
-  - id: senshi
-    name: "Senshi"
+  - id: anipm
+    name: "Ani.pm (Settlar)"
     hosts:
-      - "cdn1.anidap.biz"
-      - "senshi.to"
+      - "anipm.pk"
+      - "embed.settlar.io"
+      - "media.settlar.io"
     header_sets:
       default:
-        referer: "https://senshi.to/"
-        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
+        referer: "https://embed.settlar.io/"
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        headers:
+          # Settlar's CDN answers Sec-Fetch-Site: cross-site with
+          # 403 cross-site-hotlink-denied; an embed player sends same-site.
+          Sec-Fetch-Site: "same-site"
     codecs:
       default: "none"
-    notes: "Currently returns 404 on playlist URLs for tested titles (upstream issue)"
+    notes: "Soft-sub and hard-sub variants; HLS masters live on media.settlar.io. Referer should be the per-stream Referer from anivexa-api (default embed.settlar.io); Sec-Fetch-Site must be same-site or the CDN 403s."
 
-  - id: anineko
-    name: "AniNeko"
+  - id: animeheaven
+    name: "AnimeHeaven"
     hosts:
-      - "anineko.to"
+      - "animeheaven.me"
     header_sets:
       default:
-        referer: "https://anineko.to/"
+        referer: "https://animeheaven.me/"
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     codecs:
       default: "none"
-    notes: "No match for tested AniList IDs; upstream returns 200 but no ID mapping"
+    notes: "Direct MP4 streams; gate.php needs first-party cookies on the API side. Range supported."
 
-  - id: anidbapp
-    name: "AniDBApp"
+  - id: mmani
+    name: "MMani"
     hosts:
-      - "anidb.app"
+      - "mmani.bluesagenaturals.com"
+      - "play.anien.top"
+      - "mmani.com"
     header_sets:
       default:
-        referer: "https://anidb.app/"
+        referer: "https://mmani.bluesagenaturals.com/"
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     codecs:
       default: "none"
-    notes: "Upstream returns HTTP 503"
-
-  - id: animenosub
-    name: "AnimeNoSub"
-    hosts:
-      - "animenosub.to"
-      - "vidmoly.biz"
-      - "nova.upn.one"
-      - "bysesayeveum.com"
-    header_sets:
-      default:
-        referer: "https://animenosub.to/"
-    codecs:
-      default: "none"
-    notes: "Upstream returns HTTP 526 (Cloudflare origin cert invalid)"
-
-  - id: anibd
-    name: "AniBD"
-    hosts:
-      - "epeng.animeapps.top"
-    header_sets:
-      default:
-        referer: "https://animebd.one/"
-    codecs:
-      default: "none"
-    notes: "API endpoint returns 404 for all tested AniList IDs"
+    notes: "Sub-only uncensored BD catalogue; HLS on play.anien.top with the per-stream Referer (player origin)."

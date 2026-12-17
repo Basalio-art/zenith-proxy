@@ -101,10 +101,11 @@ func RewriteManifest(manifest string, baseURL *url.URL, referer, origin, token s
 			continue
 		}
 
-		// Apply provider-specific rewrites before proxying
-		if codec == "flixcloud-b64-xor" {
-			absoluteURL = rewriteFlixcloudSegment(absoluteURL)
-		}
+		// Apply provider-specific rewrites before proxying.
+		// FlixCloud segments keep their original .png/.webp names: the CDN only
+		// serves those exact paths (rewriting to .ts yields 404 "Item not found").
+		// The disguised extension is just hotlink camouflage; the body is
+		// AES-128-encrypted TS that the player decrypts via #EXT-X-KEY.
 
 		// Build proxy URL
 		proxyReferer := referer
@@ -146,20 +147,6 @@ func rewriteTagAttributes(line string, baseURL *url.URL, referer, origin, token,
 
 		return `URI="` + proxyURL + `"`
 	})
-}
-
-func rewriteFlixcloudSegment(urlStr string) string {
-	// Flixcloud playlists list segments as .webp or .png but they're actually .ts
-	// Rewrite extension to .ts for actual MPEG-TS content
-	if strings.HasSuffix(urlStr, ".webp") || strings.HasSuffix(urlStr, ".png") {
-		// Replace last extension
-		for _, ext := range []string{".webp", ".png"} {
-			if strings.HasSuffix(urlStr, ext) {
-				return urlStr[:len(urlStr)-len(ext)] + ".ts"
-			}
-		}
-	}
-	return urlStr
 }
 
 // DecodeFlixcloudPlaylist decodes the base64+XOR encoded Flixcloud playlist

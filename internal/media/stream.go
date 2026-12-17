@@ -39,12 +39,12 @@ const (
 
 // ProbeResult holds the result of a probe request
 type ProbeResult struct {
-	Kind         MediaKind
-	ContentType  string
-	StatusCode   int
-	RedirectURL  *url.URL
-	Headers      http.Header
-	Sample       []byte
+	Kind        MediaKind
+	ContentType string
+	StatusCode  int
+	RedirectURL *url.URL
+	Headers     http.Header
+	Sample      []byte
 }
 
 // Cloudflare/anti-bot challenge detection patterns
@@ -61,8 +61,38 @@ var challengePatterns = []string{
 	"turnstile",
 }
 
+// looksLikeMedia reports whether body bytes are recognizable media content
+// (HLS playlist, fMP4, MPEG-TS, DASH MPD, or WebM/MKV). Used to override
+// challenge/HTML misclassification: several CDNs serve real MPEG-TS segments
+// with disguised Content-Types (e.g. text/vnd.trolltech.linguist, image/jpeg),
+// and encrypted segments are high-entropy bytes that match no signature.
+func looksLikeMedia(body []byte) bool {
+	if len(body) >= 7 && strings.HasPrefix(strings.TrimSpace(string(body)), "#EXTM3U") {
+		return true
+	}
+	if len(body) >= 8 && string(body[4:8]) == "ftyp" {
+		return true
+	}
+	if len(body) >= 189 && body[0] == 0x47 && body[188] == 0x47 {
+		return true
+	}
+	if len(body) >= 4 && (string(body[:4]) == "<?xml" || strings.Contains(string(body[:min(200, len(body))]), "<MPD")) {
+		return true
+	}
+	if len(body) >= 4 && body[0] == 0x1a && body[1] == 0x45 && body[2] == 0xdf && body[3] == 0xa3 {
+		return true
+	}
+	return false
+}
+
 // isChallengeResponse detects if the upstream response is a Cloudflare/anti-bot challenge page
 func isChallengeResponse(body []byte, contentType string) bool {
+	// Real media can never be a challenge page. CDNs deliberately disguise
+	// segment Content-Types, so signature checks must win over CT heuristics
+	// (e.g. nekotube serves MPEG-TS as text/vnd.trolltech.linguist).
+	if looksLikeMedia(body) {
+		return false
+	}
 	ct := strings.ToLower(contentType)
 	// HTML or text responses with challenge indicators
 	if strings.Contains(ct, "html") || strings.Contains(ct, "text") || ct == "" {
@@ -89,6 +119,24 @@ func isChallengeResponse(body []byte, contentType string) bool {
 	return false
 }
 
+// isHTMLResponse reports whether the upstream returned an HTML page where
+// media was expected. Never trips on real media (looksLikeMedia guard), so
+// it is safe for CDNs that mislabel playlists/segments with text/html.
+func isHTMLResponse(body []byte, contentType string) bool {
+	if looksLikeMedia(body) {
+		return false
+	}
+	if strings.Contains(strings.ToLower(contentType), "html") {
+		return true
+	}
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 || trimmed[0] != '<' {
+		return false
+	}
+	lower := strings.ToLower(string(body[:min(512, len(body))]))
+	return strings.Contains(lower, "<html") || strings.Contains(lower, "<!doctype html")
+}
+
 // correctContentType infers the real Content-Type from magic bytes
 func correctContentType(body []byte, originalCT string) string {
 	if len(body) == 0 {
@@ -108,7 +156,7 @@ func correctContentType(body []byte, originalCT string) string {
 		return "video/mp4"
 	}
 	// MPEG-TS: sync byte 0x47 at 188-byte intervals
-	if len(body) >= 188 && body[0] == 0x47 && body[188] == 0x47 {
+	if len(body) >= 189 && body[0] == 0x47 && body[188] == 0x47 {
 		return "video/mp2t"
 	}
 	// WebM/MKV: EBML magic
@@ -119,7 +167,31 @@ func correctContentType(body []byte, originalCT string) string {
 	if len(body) >= 8 && body[0] == 0x00 && body[1] == 0x00 && body[2] == 0x00 {
 		return "video/mp4"
 	}
+	// Disguised image Content-Type (FlixCloud serves AES-encrypted TS
+	// segments as image/webp hotlink camouflage). Never forward an image/* type
+	// for a body that is not actually an image.
+	if strings.HasPrefix(strings.ToLower(originalCT), "image/") && !looksLikeImage(body) {
+		return "application/octet-stream"
+	}
 	return originalCT
+}
+
+// looksLikeImage reports whether body bytes carry a real image signature
+// (PNG/JPEG/GIF/WebP).
+func looksLikeImage(body []byte) bool {
+	if len(body) >= 4 && body[0] == 0x89 && body[1] == 0x50 && body[2] == 0x4e && body[3] == 0x47 {
+		return true
+	}
+	if len(body) >= 3 && body[0] == 0xff && body[1] == 0xd8 && body[2] == 0xff {
+		return true
+	}
+	if len(body) >= 4 && string(body[:4]) == "GIF8" {
+		return true
+	}
+	if len(body) >= 12 && string(body[:4]) == "RIFF" && string(body[8:12]) == "WEBP" {
+		return true
+	}
+	return false
 }
 
 // min returns the smaller of two ints
@@ -128,6 +200,30 @@ func min(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// isTransientNetError reports whether err is a raw transport failure (as
+// opposed to an HTTP-level or classification error) worth one retry: dial
+// timeouts to a dead CDN node, resets, and truncated reads.
+func isTransientNetError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	for _, frag := range []string{
+		"dial tcp",
+		"i/o timeout",
+		"connection reset",
+		"broken pipe",
+		"UNEXPECTED_EOF",
+		"EOF",
+		"no such host",
+	} {
+		if strings.Contains(msg, frag) {
+			return true
+		}
+	}
+	return false
 }
 
 // ProbeMedia does a lightweight HEAD/GET to detect media type
@@ -171,12 +267,12 @@ func ProbeMedia(ctx context.Context, targetURL string, headers http.Header, cfg 
 	kind := DetectKind(sample, respHeaders.Get("Content-Type"))
 
 	return &ProbeResult{
-		Kind:         kind,
-		ContentType:  respHeaders.Get("Content-Type"),
-		StatusCode:   resp.StatusCode,
-		RedirectURL:  resp.FinalURL,
-		Headers:      respHeaders,
-		Sample:       sample,
+		Kind:        kind,
+		ContentType: respHeaders.Get("Content-Type"),
+		StatusCode:  resp.StatusCode,
+		RedirectURL: resp.FinalURL,
+		Headers:     respHeaders,
+		Sample:      sample,
 	}, nil
 }
 
@@ -193,6 +289,11 @@ func DetectKind(body []byte, contentType string) MediaKind {
 	if strings.Contains(ct, "mp4") {
 		return MediaKindMP4
 	}
+	// MPEG-TS segments are delivered through the HLS path, which streams a
+	// non-playlist body as-is.
+	if strings.Contains(ct, "mp2t") || strings.Contains(ct, "mpeg-ts") || strings.Contains(ct, "mpegts") {
+		return MediaKindHLS
+	}
 	if strings.Contains(ct, "webm") || (len(body) >= 4 && body[0] == 0x1a && body[1] == 0x45 && body[2] == 0xdf && body[3] == 0xa3) {
 		return MediaKindWebM
 	}
@@ -206,6 +307,10 @@ func DetectKind(body []byte, contentType string) MediaKind {
 	}
 	if len(body) >= 8 && (string(body[4:8]) == "ftyp" || (body[0] == 0x00 && body[1] == 0x00 && body[2] == 0x00)) {
 		return MediaKindMP4
+	}
+	// MPEG-TS sync bytes at 188-byte intervals.
+	if len(body) >= 189 && body[0] == 0x47 && body[188] == 0x47 {
+		return MediaKindHLS
 	}
 	if len(body) >= 4 && body[0] == 0x1a && body[1] == 0x45 && body[2] == 0xdf && body[3] == 0xa3 {
 		return MediaKindWebM
@@ -308,7 +413,8 @@ func streamHLS(ctx context.Context, w http.ResponseWriter, r *http.Request, targ
 			kind := hls.DetectPlaylistType(fullBody)
 			if kind == hls.PlaylistTypeUnknown {
 				// Not a playlist after all - stream it as media
-				return streamMediaBody(w, r, resp, fullBody, "video/mp2t")
+				ct := correctContentType(fullBody, resp.Headers.Get("Content-Type"))
+				return streamMediaBody(w, r, resp, fullBody, ct)
 			}
 			manifest = string(fullBody)
 		}
@@ -333,8 +439,16 @@ func streamHLS(ctx context.Context, w http.ResponseWriter, r *http.Request, targ
 		return err
 	}
 
-	// Not a playlist - stream as media (segment)
-	return streamMediaBody(w, r, resp, peekBuf, "video/mp2t")
+	// Not a playlist - stream as media (segment). Pahenime returns fMP4
+	// segments and AnimeSalt returns MPEG-TS, so preserve the detected type
+	// instead of assuming TS.
+	// If upstream answered with an HTML page instead of media, fail loudly
+	// rather than serving the page as a 200 "segment" (e.g. AnimeSalt embeds).
+	if isHTMLResponse(peekBuf, resp.Headers.Get("Content-Type")) {
+		return errors.New("non_media_response: upstream returned an HTML page")
+	}
+	ct := correctContentType(peekBuf, resp.Headers.Get("Content-Type"))
+	return streamMediaBody(w, r, resp, peekBuf, ct)
 }
 
 // streamDASH handles DASH MPD manifests
@@ -394,6 +508,9 @@ func streamDASH(ctx context.Context, w http.ResponseWriter, r *http.Request, tar
 	}
 
 	// Not an MPD - could be an init segment or media segment
+	if isHTMLResponse(peekBuf, resp.Headers.Get("Content-Type")) {
+		return errors.New("non_media_response: upstream returned an HTML page")
+	}
 	ct := correctContentType(peekBuf, resp.Headers.Get("Content-Type"))
 	return streamMediaBody(w, r, resp, peekBuf, ct)
 }
@@ -437,6 +554,11 @@ func streamDirect(ctx context.Context, w http.ResponseWriter, r *http.Request, t
 		}
 
 		respHeaders := upstream.ConvertResponseHeadersToStd(resp.Headers)
+		// HTML instead of media → hard error, never a 200 page.
+		if isHTMLResponse(peekBuf, respHeaders.Get("Content-Type")) {
+			resp.Body.Close()
+			return nil, nil, nil, "", errors.New("non_media_response: upstream returned an HTML page")
+		}
 		ct := correctContentType(peekBuf, respHeaders.Get("Content-Type"))
 		return resp, peekBuf, respHeaders, ct, nil
 	}
@@ -450,8 +572,18 @@ func streamDirect(ctx context.Context, w http.ResponseWriter, r *http.Request, t
 	var upstreamStatus int
 	var err error
 
+	attempt := func(withRange bool) {
+		resp, peekBuf, respHeaders, ct, err = makeRequest(withRange)
+	}
+
 	if requestedRange != "" {
-		resp, peekBuf, respHeaders, ct, err = makeRequest(true)
+		attempt(true)
+		if err != nil && isTransientNetError(err) {
+			// Re-run the full request chain: AnimeGG-style sources 302 to a
+			// rotating pool of CDN nodes, and a dead node (dial i/o timeout)
+			// resolves to a live one on a fresh attempt.
+			attempt(true)
+		}
 		if err != nil {
 			return err
 		}
@@ -460,14 +592,17 @@ func streamDirect(ctx context.Context, w http.ResponseWriter, r *http.Request, t
 		// If upstream ignored Range (200) or rejected it (416), retry without Range
 		if upstreamStatus == http.StatusOK || upstreamStatus == http.StatusRequestedRangeNotSatisfiable {
 			resp.Body.Close()
-			resp, peekBuf, respHeaders, ct, err = makeRequest(false)
+			attempt(false)
 			if err != nil {
 				return err
 			}
 			upstreamStatus = resp.StatusCode
 		}
 	} else {
-		resp, peekBuf, respHeaders, ct, err = makeRequest(false)
+		attempt(false)
+		if err != nil && isTransientNetError(err) {
+			attempt(false)
+		}
 		if err != nil {
 			return err
 		}

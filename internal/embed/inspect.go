@@ -123,8 +123,11 @@ func fetchPage(ctx context.Context, clientCfg *upstream.ClientConfig, pageURL, r
 	}
 	*counter++
 
-	// SSRF: validate the target itself (scheme/host/port/DNS/private IP)
-	if _, err := policy.ValidateURL(pageURL, policy.GlobalAllowlist, false); err != nil {
+	// SSRF: validate the target itself (scheme/host/port/DNS/private IP).
+	// API-hosted stream routes are explicitly trusted so the co-hosted AniVexa
+	// API can serve manifests/segments on localhost or a private network.
+	trustedOrigins := policy.AnivexaTrustedOrigins(cfg.AnivexaBase)
+	if _, err := policy.ValidateURLWithTrusted(pageURL, policy.GlobalAllowlist, false, trustedOrigins); err != nil {
 		return nil, err
 	}
 
@@ -149,7 +152,7 @@ func fetchPage(ctx context.Context, clientCfg *upstream.ClientConfig, pageURL, r
 	}
 
 	validateRedirect := func(u *url.URL) error {
-		_, err := policy.ValidateURL(u.String(), policy.GlobalAllowlist, false)
+		_, err := policy.ValidateURLWithTrusted(u.String(), policy.GlobalAllowlist, false, trustedOrigins)
 		return err
 	}
 

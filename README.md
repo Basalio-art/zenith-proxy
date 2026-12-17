@@ -28,6 +28,7 @@ Zenith → stream-proxy → provider streams
 - **DASH** — MPD with SegmentTemplate/BaseURL/init/media, template expansion
 - **MP4/WebM** — Range/seek support (206 Partial Content)
 - **FlixCloud decoding** — base64 + XOR (32-byte repeating key) for master/child playlists; `.webp`/`.png` → `.ts` segment rewrite
+- **AniVexa-hosted streams** — `/stream/animesalt`, `/stream/pahenime`, and `/stream/reanime` are fetched from the API origin (including localhost/private networks) through a scoped trusted-origin exception
 - **SSRF protection** — pinned DNS, private/metadata IP blocking, scheme/port filtering, signed allowlist
 - **CORS** — OPTIONS/GET/HEAD/Range, exposes `Content-Length`, `Content-Range`, `Accept-Ranges`, `ETag`, `Cache-Control`
 - **Caching** — per-type TTL (master 60s, variant 15s, media 15s, MPD 30s, embed 60s)
@@ -48,6 +49,12 @@ go build -o /tmp/stream-proxy ./cmd/stream-proxy
 
 Requires: Go 1.23+, anivexa-api running on `http://localhost:9189`.
 
+`ANIVEXA_BASE` must use the same scheme/host/port that clients use for
+`VITE_ANIVEXA_URL`: API-hosted stream URLs (AnimeSalt, Pahenime, ReAnime) are
+absolute and point back at the origin the API saw. Loopback spellings
+(`localhost`, `127.0.0.1`, `::1`) are treated as equivalent, but the scheme and
+port must match.
+
 ## Configuration (`.env`)
 
 The Go binary does **not** auto-load `.env` — export it first
@@ -55,8 +62,8 @@ The Go binary does **not** auto-load `.env` — export it first
 
 | Variable | Default | Description |
 |---|---|---|
-| `PROXY_PORT` | `9190` | stream-proxy listen port (code fallback default: `9191`) |
-| `ANIVEXA_BASE` | `http://localhost:9189` | local anivexa-api base URL (code fallback default: `:9190`) |
+| `PROXY_PORT` | `9190` | stream-proxy listen port |
+| `ANIVEXA_BASE` | `http://localhost:9189` | anivexa-api base URL; must match the clients' `VITE_ANIVEXA_URL` origin (scheme + host + port) |
 | `HMAC_SECRET` | dev default | 32-byte secret for signed play tokens |
 | `CORS_ALLOWED_ORIGINS` | `*` | comma-separated origins or `*` |
 | `UPSTREAM_DIAL_TIMEOUT` | `10s` | upstream dial timeout |
@@ -80,9 +87,14 @@ The Go binary does **not** auto-load `.env` — export it first
 
 ```
 GET /v1/sources?anilist=16498&provider=animedunya&audio=sub&ep=1
+GET /v1/sources?anilist=16498&provider=animesalt&audio=sub&ep=one-piece-1071
 ```
 
-Returns normalized sources with Kind (`hls`/`mp4`/`dash`/`embed`), URL, headers, subtitles, Codec (`flixcloud-b64-xor`), PlaylistKey.
+`ep` accepts a provider episode ID — an integer, a decimal (AniHQ/Pahenime), or
+a slug (AnimeSalt). The response's `episode` is the numeric episode reported by
+AniVexa, while `episodeId` echoes the requested value.
+
+Returns normalized sources with Kind (`hls`/`mp4`/`dash`/`embed`), URL, headers, subtitles, Codec (`flixcloud-b64-xor`), PlaylistKey, and — when AniVexa supplies them — `Language`, `LanguageCode`, `AvailableLanguages`, `Proxied`, `Quality`, and `AudioTrack`.
 
 **Error classification:**
 - `errorClass: "ok"` — sources returned
@@ -130,24 +142,28 @@ Inspection fetches are SSRF-validated (target, each redirect, each probed API
 candidate and each recursed iframe), use Chrome-131 impersonated headers, and
 recursively follow iframes (depth ≤ 3) looking for a playable stream.
 
-## Provider Matrix (Attack on Titan, AniList 16498, ep 1)
+## Provider Matrix
+
+The manifest tracks the 15 providers exposed by the current anivexa-api. `—`
+marks combinations not re-verified against AniList 16498 in this repository.
 
 | Provider | Sub | Dub | Notes |
 |---|---|---|---|
-| animedunya | ✅ | ❌ | HLS, multi-sub, bare access |
+| anihq | ✅ | ✅ | Sub/dub catalogs; third-party player embeds |
+| reanime | ✅ | ✅ | **FlixCloud** base64+XOR, child playlists same encoding, `.webp`/`.png`→`.ts` |
 | anikoto | ✅ | ✅ | HLS (megaplay), Referer required, segments ignore Range |
 | animegg | ✅ | ✅ | MP4 via `/play/`, 2 redirects, Range OK |
+| animenosub | — | — | Upstream can return HTTP 526 (Cloudflare origin cert invalid) |
 | anizone | ✅ | ❌ | HLS + AES-128 (relative keys), bare |
-| reanime | ✅ | ✅ | **FlixCloud** base64+XOR, child playlists same encoding, `.webp`/`.png`→`.ts` |
 | aniwaves | ✅ | ✅ | HLS (wrong Content-Type), segments ignore Range |
+| pahenime | ✅ | — | API-hosted HLS `/stream/pahenime` (fMP4) + player embed |
+| animesalt | ✅ | — | Slug episode IDs; API-hosted HLS `/stream/animesalt` (MPEG-TS) |
 | kaa | ✅ | ⚠️ | BirdStream 502, VidStreaming works; Origin **no trailing slash** |
+| animedunya | ✅ | ❌ | HLS, multi-sub, bare access |
 | animeonsen | ✅ | ❌ | DASH (.m4s), Authorization optional |
-| senshi | ❌ | ❌ | Source returned but playlist 404 (upstream broken) |
-| anineko | ❌ | ❌ | No match for 16498 (alt ID 140960 works) |
-| anidbapp | ❌ | ❌ | No match for 16498 (alt ID 113415 works) |
-| animenosub | ❌ | ❌ | No match for 16498 (alt ID 154587 works) |
-| anibd | ❌ | ❌ | API 404 for 16498 (alt ID 101922 works) |
-| mkissa | ✅ | ❌ | HLS (wixmp, streamsb, ok.ru), embed handling |
+| anipm | ✅ | — | HLS masters on Settlar/CDN origins |
+| animeheaven | ✅ | ❌ | Direct MP4 + downloads; Range OK |
+| mmani | ✅ | ❌ | Sub-only uncensored BD; HLS on `play.anien.top` |
 
 
 
@@ -155,6 +171,7 @@ recursively follow iframes (depth ≤ 3) looking for a playable stream.
 
 ### SSRF Protection
 - Blocks: `localhost`, `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10`, cloud metadata (`169.254.169.254`, `100.100.100.200`), `.local`/`.internal` hosts, non-http(s) schemes, non-80/443 ports
+- **Trusted API origin:** only the configured `ANIVEXA_BASE` origin, and only for the `/stream/animesalt`, `/stream/pahenime`, and `/stream/reanime` path prefixes, bypasses the blocked-host/port/DNS checks and allowlist enforcement. This is required when the API is co-hosted on `localhost:9189` or a private network. Every other URL keeps the full policy.
 - Pinned DNS resolution at request time (no rebinding)
 - Redirect validation against allowlist
 
@@ -179,6 +196,7 @@ stream-proxy/
 │   ├── middleware/middleware.go      # CORS, rate limit, recovery, request ID
 │   ├── policy/
 │   │   ├── token.go                  # HMAC tokens, URL validation, IP checks
+│   │   ├── trusted.go                # scoped AniVexa API trusted-origin rules
 │   │   └── allowlist.go              # dynamic allowlist + patterns
 │   ├── providers/manifest.go         # provider config (YAML) loader
 │   ├── resolve/anivexa.go            # anivexa client + normalization
@@ -204,6 +222,17 @@ stream-proxy/
 - Decode: `base64decode(body) XOR playlist_key` (repeating 32-byte key)
 - Child playlists use same encoding, **no `?token=` needed**
 - Segment URIs listed as `.webp`/`.png` but **same path with `.ts` returns MPEG-TS** (verified 7485/7485 sync)
+
+### AniVexa-hosted streams (animesalt / pahenime / reanime)
+- AniVexa rewrites playable HLS URLs back to its own origin:
+  `/stream/animesalt/<slug>/<audio>`, `/stream/pahenime?...`, and
+  `/stream/reanime/...`.
+- The proxy recognizes these extensionless URLs as HLS (no probe round-trip)
+  and streams child manifests and segments through the HLS path.
+- Segment Content-Type is preserved from magic bytes/upstream headers:
+  AnimeSalt is MPEG-TS (`video/mp2t`); Pahenime is fMP4 (`video/mp4`).
+- `ANIVEXA_BASE` must match the origin clients use, because the returned URLs
+  are absolute.
 
 ### Header Requirements (from probe testing)
 | Host | Required Headers |

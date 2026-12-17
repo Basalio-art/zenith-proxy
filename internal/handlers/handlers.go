@@ -26,8 +26,10 @@ func Meta(cfg *config.Config) gin.HandlerFunc {
 		m := providers.LoadedManifest
 		hostCount := 0
 		patternCount := 0
+		providerIDs := []string{}
 		if m != nil {
 			for _, p := range m.Providers {
+				providerIDs = append(providerIDs, p.ID)
 				hostCount += len(p.Hosts)
 				for _, h := range p.Hosts {
 					if strings.Contains(h, ".") {
@@ -37,15 +39,15 @@ func Meta(cfg *config.Config) gin.HandlerFunc {
 			}
 		}
 		c.JSON(http.StatusOK, gin.H{
-			"name":              "stream-proxy",
-			"version":           "0.1.0",
-			"anivexa_base":      cfg.AnivexaBase,
-			"providers":         []string{"mkissa", "reanime", "anikoto", "animegg", "anizone", "aniwaves", "kaa", "animedunya", "animeonsen", "senshi"},
-			"allowlist_hosts":   policy.GlobalAllowlist.HostCount(),
+			"name":               "stream-proxy",
+			"version":            "0.1.0",
+			"anivexa_base":       cfg.AnivexaBase,
+			"providers":          providerIDs,
+			"allowlist_hosts":    policy.GlobalAllowlist.HostCount(),
 			"allowlist_patterns": policy.GlobalAllowlist.PatternCount(),
-			"manifest_loaded":   m != nil,
-			"manifest_hosts":    hostCount,
-			"manifest_patterns": patternCount,
+			"manifest_loaded":    m != nil,
+			"manifest_hosts":     hostCount,
+			"manifest_patterns":  patternCount,
 		})
 	}
 }
